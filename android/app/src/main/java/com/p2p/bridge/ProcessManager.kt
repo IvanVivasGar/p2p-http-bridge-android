@@ -14,6 +14,7 @@ object Prefs {
     private const val FILE = "bridge"
     private const val KEY_PORT = "port"
     private const val KEY_AUTOSTART = "autostart"
+    private const val KEY_AUTO_LAUNCH = "auto_launch"
     const val DEFAULT_PORT = 8080
 
     private fun sp(ctx: Context) = ctx.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -24,6 +25,10 @@ object Prefs {
     /** Start automatically when the device boots. On by default. */
     fun autostart(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_AUTOSTART, true)
     fun setAutostart(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean(KEY_AUTOSTART, v).apply()
+
+    /** Launch Stremio automatically after starting the bridge. On by default. */
+    fun autoLaunch(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_AUTO_LAUNCH, true)
+    fun setAutoLaunch(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean(KEY_AUTO_LAUNCH, v).apply()
 }
 
 /**

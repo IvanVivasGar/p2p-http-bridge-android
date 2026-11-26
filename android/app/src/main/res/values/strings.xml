@@ -6,6 +6,12 @@
     <string name="btn_stop">Detener</string>
     <string name="port_label">Puerto</string>
     <string name="autostart">Iniciar con el sistema</string>
+    <string name="auto_launch">Abrir Stremio automáticamente</string>
+    <string name="btn_launch_stremio">Abrir Stremio</string>
+    <string name="btn_install_addon">Instalar Addon en Stremio</string>
+    <string name="auto_launching">Abriendo Stremio en %1$d s… (Presiona cualquier botón para pausar)</string>
+    <string name="auto_launch_cancelled">Auto-apertura pausada</string>
+    <string name="stremio_not_found">Stremio no encontrado en este dispositivo</string>
     <string name="log_label">Registro en vivo</string>
     <string name="state_stopped">Detenido</string>
     <string name="state_starting">Iniciando…</string>

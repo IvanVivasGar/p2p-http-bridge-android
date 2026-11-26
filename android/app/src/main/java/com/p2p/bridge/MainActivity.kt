@@ -1,40 +1,75 @@
 package com.p2p.bridge
 
 import android.app.Activity
-import android.graphics.Color
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent
+import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
 
 /**
- * Minimal Android TV / Leanback-style diagnostics screen: start/stop, status, port selector,
- * autostart toggle, live daemon health and the live log. Fully operable with a D-pad remote.
+ * Android TV / Leanback launcher & diagnostics screen.
+ *
+ * Behaviors:
+ *  - Auto-starts the BridgeService on launch (zero manual clicks required).
+ *  - If Stremio is installed and auto-launch is enabled (default), launches Stremio after a 2-second
+ *    safety cushion unless any D-pad key is pressed to inspect settings/logs.
+ *  - One-click "Install Addon in Stremio" deep-link (stremio://127.0.0.1:8080/manifest.json).
  */
 class MainActivity : Activity(), BridgeState.Listener {
 
+    companion object {
+        const val STREMIO_PACKAGE = "com.stremio.one"
+        private const val COUNTDOWN_SECONDS = 2
+    }
+
     private lateinit var status: TextView
     private lateinit var stats: TextView
+    private lateinit var launchStatus: TextView
     private lateinit var btnToggle: Button
+    private lateinit var btnLaunchStremio: Button
+    private lateinit var btnInstallAddon: Button
     private lateinit var portValue: TextView
     private lateinit var logText: TextView
     private lateinit var logScroll: ScrollView
+    private lateinit var chkAutostart: CheckBox
+    private lateinit var chkAutoLaunch: CheckBox
 
     private val main = Handler(Looper.getMainLooper())
     private var port = Prefs.DEFAULT_PORT
     private var logLines = 0
 
     @Volatile private var polling = false
+    private var countdownRemaining = COUNTDOWN_SECONDS
+    private var countdownCancelled = false
+
     private val applyPortRunnable = Runnable {
-        // Port changed while the bridge is active: restart it on the new port.
         if (isActive()) BridgeService.start(this, port)
+    }
+
+    private val autoLaunchRunnable = object : Runnable {
+        override fun run() {
+            if (countdownCancelled || isFinishing || isDestroyed) return
+            if (countdownRemaining > 0) {
+                launchStatus.visibility = View.VISIBLE
+                launchStatus.text = getString(R.string.auto_launching, countdownRemaining)
+                countdownRemaining--
+                main.postDelayed(this, 1000)
+            } else {
+                launchStremio(finishOnLaunch = true)
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -43,32 +78,141 @@ class MainActivity : Activity(), BridgeState.Listener {
 
         status = findViewById(R.id.status)
         stats = findViewById(R.id.stats)
+        launchStatus = findViewById(R.id.launchStatus)
         btnToggle = findViewById(R.id.btnToggle)
+        btnLaunchStremio = findViewById(R.id.btnLaunchStremio)
+        btnInstallAddon = findViewById(R.id.btnInstallAddon)
         portValue = findViewById(R.id.portValue)
         logText = findViewById(R.id.logText)
         logScroll = findViewById(R.id.logScroll)
-        val chkAutostart = findViewById<CheckBox>(R.id.chkAutostart)
+        chkAutostart = findViewById(R.id.chkAutostart)
+        chkAutoLaunch = findViewById(R.id.chkAutoLaunch)
         val btnMinus = findViewById<Button>(R.id.btnPortMinus)
         val btnPlus = findViewById<Button>(R.id.btnPortPlus)
 
         port = Prefs.port(this)
         portValue.text = port.toString()
+
         chkAutostart.isChecked = Prefs.autostart(this)
-        chkAutostart.setOnCheckedChangeListener { _, checked -> Prefs.setAutostart(this, checked) }
+        chkAutostart.setOnCheckedChangeListener { _, checked ->
+            cancelAutoLaunch()
+            Prefs.setAutostart(this, checked)
+        }
+
+        chkAutoLaunch.isChecked = Prefs.autoLaunch(this)
+        chkAutoLaunch.setOnCheckedChangeListener { _, checked ->
+            cancelAutoLaunch()
+            Prefs.setAutoLaunch(this, checked)
+        }
 
         btnToggle.setOnClickListener {
+            cancelAutoLaunch()
             if (isActive()) BridgeService.stop(this) else BridgeService.start(this, port)
         }
 
-        // OK = ±1, long OK = ±100 (typing digits with a TV remote is painful).
-        btnMinus.setOnClickListener { changePort(-1) }
-        btnMinus.setOnLongClickListener { changePort(-100); true }
-        btnPlus.setOnClickListener { changePort(+1) }
-        btnPlus.setOnLongClickListener { changePort(+100); true }
+        btnLaunchStremio.setOnClickListener {
+            cancelAutoLaunch()
+            launchStremio(finishOnLaunch = false)
+        }
 
-        btnToggle.requestFocus()
+        btnInstallAddon.setOnClickListener {
+            cancelAutoLaunch()
+            installAddonInStremio()
+        }
+
+        btnMinus.setOnClickListener { cancelAutoLaunch(); changePort(-1) }
+        btnMinus.setOnLongClickListener { cancelAutoLaunch(); changePort(-100); true }
+        btnPlus.setOnClickListener { cancelAutoLaunch(); changePort(+1) }
+        btnPlus.setOnLongClickListener { cancelAutoLaunch(); changePort(+100); true }
+
         renderLogs()
         renderState()
+
+        // 1. Auto-start the bridge service immediately on launch
+        if (!isActive()) {
+            BridgeService.start(this, port)
+        }
+
+        // 2. Check Stremio installation and schedule auto-launch if configured
+        val stremioInstalled = isPackageInstalled(STREMIO_PACKAGE)
+        if (!stremioInstalled) {
+            launchStatus.visibility = View.VISIBLE
+            launchStatus.text = getString(R.string.stremio_not_found)
+            btnLaunchStremio.isEnabled = false
+            btnInstallAddon.isEnabled = false
+            btnToggle.requestFocus()
+        } else if (Prefs.autoLaunch(this)) {
+            launchStatus.visibility = View.VISIBLE
+            launchStatus.text = getString(R.string.auto_launching, countdownRemaining)
+            btnLaunchStremio.requestFocus()
+            main.postDelayed(autoLaunchRunnable, 1000)
+        } else {
+            btnLaunchStremio.requestFocus()
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Any user interaction with the remote cancels the automatic countdown to let them inspect settings.
+        if (event.action == KeyEvent.ACTION_DOWN && !countdownCancelled && countdownRemaining > 0) {
+            cancelAutoLaunch()
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun cancelAutoLaunch() {
+        if (!countdownCancelled) {
+            countdownCancelled = true
+            main.removeCallbacks(autoLaunchRunnable)
+            launchStatus.text = getString(R.string.auto_launch_cancelled)
+            launchStatus.postDelayed({
+                if (countdownCancelled) launchStatus.visibility = View.GONE
+            }, 3000)
+        }
+    }
+
+    private fun launchStremio(finishOnLaunch: Boolean) {
+        val intent = packageManager.getLaunchIntentForPackage(STREMIO_PACKAGE)
+        if (intent != null) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            if (finishOnLaunch) {
+                finish()
+            }
+        } else {
+            Toast.makeText(this, R.string.stremio_not_found, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun installAddonInStremio() {
+        val manifestUri = Uri.parse("stremio://127.0.0.1:$port/manifest.json")
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, manifestUri)
+            intent.setPackage(STREMIO_PACKAGE)
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                // Fallback: try opening without restricting to package
+                val fallbackIntent = Intent(Intent.ACTION_VIEW, manifestUri)
+                fallbackIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(fallbackIntent)
+            } catch (err: Exception) {
+                Toast.makeText(
+                    this,
+                    "En Stremio -> Addons, agrega la URL: http://127.0.0.1:$port/manifest.json",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun isPackageInstalled(packageName: String): Boolean {
+        return try {
+            packageManager.getPackageInfo(packageName, 0)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     override fun onStart() {
@@ -94,13 +238,18 @@ class MainActivity : Activity(), BridgeState.Listener {
         super.onStop()
     }
 
+    override fun onDestroy() {
+        main.removeCallbacks(autoLaunchRunnable)
+        super.onDestroy()
+    }
+
     // ---- BridgeState.Listener (main thread)
 
     override fun onStateChanged() = renderState()
 
     override fun onLog(line: String) {
         logLines++
-        if (logLines > 600) { // keep the TextView small on a 1 GB device
+        if (logLines > 600) {
             renderLogs()
             return
         }
@@ -139,7 +288,6 @@ class MainActivity : Activity(), BridgeState.Listener {
     }
 
     private fun scrollLogToEnd() {
-        // scrollTo (not fullScroll) so D-pad focus isn't stolen.
         logScroll.post { logScroll.scrollTo(0, logText.height) }
     }
 
@@ -148,7 +296,7 @@ class MainActivity : Activity(), BridgeState.Listener {
         Prefs.setPort(this, port)
         portValue.text = port.toString()
         main.removeCallbacks(applyPortRunnable)
-        main.postDelayed(applyPortRunnable, 900) // debounce rapid presses
+        main.postDelayed(applyPortRunnable, 900)
     }
 
     // ---- live /health
